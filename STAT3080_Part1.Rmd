@@ -1,0 +1,197 @@
+
+---
+title: "STAT 3080 — Part 1 Project (What Factors Impact Obesity Across different Countries)"
+author: "Alex Xue"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    number_sections: true
+    toc: false
+    latex_engine: xelatex
+fontsize: 11pt
+geometry: margin=1in
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 7, fig.height = 4.5)
+set.seed(3080)
+```
+
+```{r libraries}
+pkgs <- c("readr","dplyr","ggplot2","WDI","countrycode","janitor","knitr","scales")
+to_install <- pkgs[!pkgs %in% rownames(installed.packages())]
+if (length(to_install) > 0) install.packages(to_install)
+
+library(readr); library(dplyr); library(ggplot2)
+library(WDI); library(countrycode); library(janitor); library(knitr); library(scales)
+```
+
+# 1. Introduction
+
+Obesity has become one of the most significant global public health challenges in recent decades. It not only affects individual well-being but also contributes to the burden of chronic diseases such as cardiovascular disease, diabetes, and certain cancers. Understanding the factors that contribute to obesity is therefore essential for designing effective public health interventions. This report focuses on examining how **economic prosperity** (as measured by GDP per capita) and **alcohol consumption** are associated with **adult obesity prevalence** across countries.
+
+The two research question of this exploratory analysis are: 
+1. Do countries with **higher GDP per capita** have **higher or lower obesity prevalence**?
+2. Do countries with **greater alcohol consumption per capita** have **higher obesity prevalence**?
+
+The purpose of this study is to explore these relationships descriptively using publicly available data from the **World Health Organization (WHO)** and the **World Bank (WDI)**. The analysis will focus on identifying general patterns and trends rather than making causal claims. In line with the course guidelines, no statistical inference will be performed; the study will remain exploratory in nature and based solely on descriptive summaries and visualizations.
+
+# 2. Data Summary
+The analysis draws on two reputable global datasets. The first dataset comes from the **World Health Organization (WHO)**, which reports **adult obesity prevalence**—defined as the percentage of adults aged 18 and above with a Body Mass Index (BMI) greater than or equal to 30. The second dataset comes from the **World Development Indicators (WDI)** by the **World Bank**, which provides estimates of **GDP per capita** (current U.S. dollars) and **alcohol consumption per capita** (liters of pure alcohol per adult aged 15+).
+
+Since both WHO and WDI datasets are **population-level** data rather than samples, they represent country-level aggregates collected through national health systems, economic reporting, and international surveys. The data therefore represent entire national populations, not subsets or samples. This makes them well-suited for global descriptive comparisons.
+
+After importing the datasets, several data cleaning and modification steps were necessary. Column names were standardized, missing values were removed, and country codes were harmonized using ISO3 identifiers to facilitate merging. Both datasets were then joined by country and year. Since the completeness of data varies over time, the analysis automatically identifies the year with the **most complete coverage** (fewest missing values) to ensure consistency and comparability across variables.
+
+Potential data issues include missing or inconsistent country names, incomplete reporting for certain developing nations, and possible differences in measurement years between WHO and WDI data sources. However, these limitations are expected and have been mitigated by selecting the most complete year of data for analysis. Overall, the datasets are appropriate for this project because they are comprehensive, publicly available, and directly related to the research question of global obesity determinants.
+## Import & cleaning
+
+```{r import}
+# ---- WHO CSV (robust headers) ----
+who_csv <- "obesity-prevalence-adults-who-gho.csv"
+stopifnot(file.exists(who_csv))
+
+ob_raw <- read_csv(who_csv, show_col_types = FALSE) %>% clean_names()
+cols <- names(ob_raw)
+pick_first <- function(choices, pool) { m <- intersect(choices, pool); if (length(m)) m[1] else NA_character_ }
+
+country_col <- pick_first(c("entity","country","location","name"), cols)
+code_col    <- pick_first(c("code","iso3","iso3c","iso_3","three_letter_country_code"), cols)
+year_col    <- pick_first(c("year","time","date"), cols)
+value_col   <- pick_first(c("value","obesity_prevalence_adults_who_gho","adult_obesity_prevalence",
+                            "obesity_prevalence","obesity_rate","prevalence"), cols)
+if (is.na(value_col)) {
+  numeric_cols <- names(dplyr::select(ob_raw, where(is.numeric)))
+  value_candidates <- setdiff(numeric_cols, year_col)
+  stopifnot(length(value_candidates) > 0)
+  value_col <- value_candidates[1]
+}
+
+obesity_all <- ob_raw %>%
+  mutate(iso3_tmp = if (!is.na(code_col)) .data[[code_col]] else NA_character_) %>%
+  transmute(
+    country_who = .data[[country_col]],
+    iso3    = iso3_tmp,
+    year    = as.integer(.data[[year_col]]),
+    obesity_pct = as.numeric(.data[[value_col]])
+  ) %>%
+  mutate(iso3 = ifelse(is.na(iso3) | iso3 == "", countrycode(country_who, "country.name", "iso3c"), iso3)) %>%
+  filter(!is.na(iso3), !is.na(obesity_pct), !is.na(year))
+
+# ---- WDI pull ----
+wb_all <- WDI(country = "all",
+              indicator = c(gdp_pc = "NY.GDP.PCAP.CD",
+                            alcohol_lit = "SH.ALC.PCAP.LI"),
+              start = 1990, end = as.numeric(format(Sys.Date(), "%Y")),
+              extra = TRUE) %>%
+  clean_names() %>%
+  mutate(iso3 = countrycode(iso2c, "iso2c", "iso3c"),
+         year = as.integer(year)) %>%
+  select(iso3, country_wdi = country, year, gdp_pc, alcohol_lit, region)
+
+# ---- Join across all years, compute completeness, choose best year ----
+joined <- obesity_all %>%
+  inner_join(wb_all, by = c("iso3","year")) %>%
+  filter(!is.na(region)) %>%
+  mutate(
+    # prefer WHO country name, fall back to WDI
+    country = dplyr::coalesce(country_who, country_wdi),
+    complete = !is.na(gdp_pc) & !is.na(alcohol_lit) & !is.na(obesity_pct)
+  )
+
+year_stats <- joined %>%
+  group_by(year) %>%
+  summarise(n_complete = sum(complete), .groups = "drop") %>%
+  arrange(desc(n_complete))
+
+stopifnot(nrow(year_stats) > 0, max(year_stats$n_complete) > 0)
+
+best_year <- year_stats$year[1]
+
+dat <- joined %>%
+  filter(year == best_year, complete) %>%
+  select(country, iso3, year, obesity_pct, gdp_pc, alcohol_lit, region)
+
+message("Analysis year selected: ", best_year, " with ", nrow(dat), " countries.")
+glimpse(dat)
+```
+
+# 3. Exploratory Analysis
+
+```{r helpers}
+quartile_group <- function(x) {
+  q <- dplyr::ntile(x, 4)
+  lab <- ifelse(is.na(q), NA_character_,
+                ifelse(q == 1, "Bottom 25%",
+                       ifelse(q == 4, "Top 25%", "Middle 50%")))
+  factor(lab, levels = c("Bottom 25%","Middle 50%","Top 25%"))
+}
+```
+
+This section summarizes the key numerical and graphical findings from the cleaned and merged dataset. The exploratory analysis is divided into two parts: numerical summaries and graphical summaries. Both types of summaries are presented to highlight different aspects of the relationship between economic and lifestyle factors and obesity rates.
+
+## 3.1 Numerical summaries
+The numerical summaries provide aggregate comparisons across quartiles of GDP per capita and alcohol consumption per capita. By dividing the data into quartiles, we can explore how average obesity prevalence differs between relatively poorer and wealthier countries, as well as between countries with lower and higher alcohol consumption.
+
+```{r num1}
+tab_gdp <- dat %>%
+  mutate(gdp_q = quartile_group(gdp_pc)) %>%
+  group_by(gdp_q) %>%
+  summarise(mean_obesity = mean(obesity_pct), n = dplyr::n(), .groups = "drop")
+kable(tab_gdp, digits = 2, caption = paste0("Mean obesity prevalence by GDP-per-capita quartile (", best_year, ")"))
+```
+As expected, the mean obesity rate tends to increase as GDP per capita rises. Countries in the **top income quartile** generally exhibit higher obesity prevalence compared to those in the bottom quartile. This pattern reflects the global nutrition transition—wealthier societies often experience higher calorie intake and sedentary lifestyles. However, some upper-middle-income countries show intermediate levels of obesity, suggesting regional and cultural factors also play a role.
+
+```{r num2}
+tab_alc <- dat %>%
+  mutate(alc_q = quartile_group(alcohol_lit)) %>%
+  group_by(alc_q) %>%
+  summarise(mean_obesity = mean(obesity_pct), n = dplyr::n(), .groups = "drop")
+kable(tab_alc, digits = 2, caption = paste0("Mean obesity prevalence by alcohol-per-capita quartile (", best_year, ")"))
+```
+Similarly, obesity prevalence tends to be higher in countries with greater alcohol consumption per capita. This relationship may be driven by lifestyle and dietary habits that accompany higher alcohol intake, as well as broader cultural norms around food and drink. However, because this study is descriptive, we cannot claim causation—alcohol consumption may simply correlate with broader socioeconomic development and dietary behavior patterns.
+
+## 3.2 Graphical summaries
+The graphical summaries visualize these relationships across countries for the most complete year of data. Scatterplots allow for an intuitive assessment of how obesity prevalence varies across the full spectrum of income and alcohol consumption levels.
+
+```{r fig1, fig.cap=paste0('Obesity prevalence vs GDP per capita, ', best_year)}
+ggplot(dat, aes(x = gdp_pc, y = obesity_pct)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = FALSE) +
+  scale_x_continuous(labels = label_dollar(scale = 1)) +
+  labs(x = "GDP per capita (current US$)",
+       y = "Obesity prevalence (% adults, WHO)",
+       title = paste0("Obesity vs Income Across Countries in ", best_year))
+```
+The scatterplot indicates a **positive nonlinear association** between GDP per capita and obesity prevalence. At very low income levels, obesity rates are low; however, as countries develop economically, obesity rates tend to increase rapidly before plateauing among the richest nations. This pattern highlights how economic development can bring both benefits (increased resources) and challenges (unhealthy diet and inactivity).
+
+```{r fig2, fig.cap=paste0('Obesity prevalence vs alcohol consumption per capita, ', best_year)}
+ggplot(dat, aes(x = alcohol_lit, y = obesity_pct)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = FALSE) +
+  labs(x = "Alcohol per capita (liters of pure alcohol, age 15+)",
+       y = "Obesity prevalence (% adults, WHO)",
+       title = paste0("Obesity vs Alcohol Consumption in ", best_year))
+```
+The second scatterplot suggests a modest positive relationship between alcohol consumption and obesity prevalence. The relationship appears weaker and more dispersed than for GDP per capita, implying that alcohol use is only one of many factors influencing obesity levels. Outliers exist, particularly among countries with high alcohol use but moderate obesity rates, possibly due to differences in diet composition or physical activity levels.
+
+# 4. Conclusions
+
+This analysis explored the global patterns of adult obesity prevalence and its association with GDP per capita and alcohol consumption. Using WHO and World Bank data, we found that higher-income countries tend to have higher average obesity rates. The relationship between alcohol consumption and obesity is also positive but less pronounced.
+
+These findings suggest that as countries experience economic growth, lifestyle factors associated with affluence—such as increased food availability, processed food consumption, and sedentary behavior—may lead to rising obesity rates. Conversely, in low-income countries, undernutrition and limited access to calorie-dense foods may still dominate, resulting in lower obesity prevalence.
+
+It is important to emphasize that these results are **descriptive** and should not be interpreted causally. Factors such as cultural norms, urbanization, and health policies also influence obesity patterns but are not included in this analysis. Future research could incorporate additional variables such as diet composition, physical activity, and healthcare expenditure to provide a more complete understanding of obesity’s determinants.
+
+Overall, the results align with established public health literature suggesting that economic development brings both opportunities and risks. Policymakers in high-income nations should consider targeted interventions—such as nutrition education and promotion of active lifestyles—to mitigate the negative health effects associated with prosperity.
+
+\newpage
+# 5. References
+
+- World Health Organization (2024). *Global Health Observatory (GHO) Data: Obesity prevalence among adults (BMI ≥ 30)*. Retrieved from https://www.who.int/data/gho.
+- World Bank (2024). *World Development Indicators (WDI): GDP per capita and alcohol consumption*. Retrieved from https://data.worldbank.org.
+-“Data Page: Prevalence rate of obesity in adults”. Our World in Data (2025). Data adapted from World Health Organization. Retrieved from https://archive.ourworldindata.org/20250909-093708/grapher/obesity-prevalence-adults-who-gho.html [online resource] (archived on September 9, 2025).
+- Yihui Xie, J.J. Allaire, Garrett Grolemund (2023). *R Markdown: The Definitive Guide*. CRC Press.
+- OpenAI. (2025, November 4). ChatGPT (GPT-5) response to “Provide me with some guideline on coding and cleaning this dataset in my RMarkdown project report.” ChatGPT. https://chat.openai.com/
+- OpenAI. (2025, November 4). ChatGPT (GPT-5) response to “Help me fix these errors in my RMarkdown project report.” ChatGPT. https://chat.openai.com/
+- OpenAI. (2025, November 4). ChatGPT (GPT-5) response to “Help me polished the words and fix all the grammar mistakes in my RMarkdown project report.” ChatGPT. https://chat.openai.com/
